@@ -1,39 +1,67 @@
-PLAN_QUOTAS = {
-    "free": {"api_call_limit": 1000, "token_limit": 100_000},
-    "pro": {"api_call_limit": 50_000, "token_limit": 5_000_000},
+"""Pinned prices and integer money math.
+
+Unit: pico-USD (1e-12 USD). Chosen so every price below is an exact integer
+per single token, so costs never need dividing (and never need rounding)
+until we display or invoice them.
+
+Token convention (matches OpenAI-style usage objects):
+  input_tokens  = ALL input tokens, cached ones included
+  output_tokens = ALL output tokens, reasoning ones included
+so cached_input_tokens <= input_tokens and reasoning_tokens <= output_tokens.
+"""
+from dataclasses import dataclass
+
+PRICING_VERSION = "2026-12-01"
+
+PICO_USD_PER_USD = 10**12
+PICO_USD_PER_CENT = 10**10
+
+# $1.50 per 1M fresh input tokens  -> 1.5e-6 USD/token -> 1,500,000 pico-USD/token
+PICO_USD_PER_TOKEN = {
+    "input": 1_500_000,        # $1.50 / 1M tokens
+    "cached_input": 375_000,   # $0.375 / 1M tokens (25% of fresh input)
+    "output": 6_000_000,       # $6.00 / 1M tokens (reasoning billed here too)
 }
-
-# 1 cent = 10,000 micro-cents.
-# 0.15 cents / 1,000 tokens  == 1,500,000 micro-cents / 1,000,000 tokens
-# 0.0375 cents / 1,000 tokens == 375,000 micro-cents / 1,000,000 tokens
-# 0.60 cents / 1,000 tokens  == 6,000,000 micro-cents / 1,000,000 tokens
-PRICE_PER_1M_TOKENS_MICROCENTS = {
-    "input": 1_500_000,
-    "cached_input": 375_000,   # cached input is cheaper than fresh input
-    "output": 6_000_000,       # reasoning tokens are billed at this same output rate
-}
+PICO_USD_PER_API_CALL = 100_000_000  # $0.0001 per call
 
 
-def calculate_cost_micro_cents(token_breakdown: dict) -> int:
-    """Returns cost in integer micro-cents. Categories are priced separately,
-    never simply summed together, and all arithmetic stays in integers so
-    no rounding error can accumulate across many usage events."""
-    input_tokens = token_breakdown.get("input_tokens", 0)
-    cached_input_tokens = token_breakdown.get("cached_input_tokens", 0)
-    output_tokens = token_breakdown.get("output_tokens", 0)
-    reasoning_tokens = token_breakdown.get("reasoning_tokens", 0)
+@dataclass(frozen=True)
+class TokenUsage:
+    input_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
 
-    cost = 0
-    cost += (input_tokens * PRICE_PER_1M_TOKENS_MICROCENTS["input"]) // 1_000_000
-    cost += (cached_input_tokens * PRICE_PER_1M_TOKENS_MICROCENTS["cached_input"]) // 1_000_000
-    # reasoning tokens count as output tokens for pricing purposes
-    total_output = output_tokens + reasoning_tokens
-    cost += (total_output * PRICE_PER_1M_TOKENS_MICROCENTS["output"]) // 1_000_000
-    return cost
+    def __post_init__(self):
+        if min(self.input_tokens, self.cached_input_tokens,
+               self.output_tokens, self.reasoning_tokens) < 0:
+            raise ValueError("token counts cannot be negative")
+        if self.cached_input_tokens > self.input_tokens:
+            raise ValueError("cached_input_tokens is part of input_tokens, so it cannot exceed it")
+        if self.reasoning_tokens > self.output_tokens:
+            raise ValueError("reasoning_tokens is part of output_tokens, so it cannot exceed it")
 
 
-def micro_cents_to_display_string(micro_cents: int) -> str:
-    """Formats integer micro-cents as a human-readable dollar string,
-    ONLY at the display boundary -- never used in stored or summed values."""
-    dollars = micro_cents / 1_000_000_00  # 1,000,000 micro-cents = 1 cent = 0.01 dollars
-    return f"${dollars:.6f}"
+def token_cost_pico_usd(u: TokenUsage) -> int:
+    fresh_input = u.input_tokens - u.cached_input_tokens
+    return (fresh_input * PICO_USD_PER_TOKEN["input"]
+            + u.cached_input_tokens * PICO_USD_PER_TOKEN["cached_input"]
+            + u.output_tokens * PICO_USD_PER_TOKEN["output"])
+
+
+def billable_token_quantity(u: TokenUsage) -> int:
+    """Tokens counted against the quota: every token processed, once."""
+    return u.input_tokens + u.output_tokens
+
+
+def pico_usd_to_cents(pico_usd: int) -> int:
+    """Round half-up to whole cents. Used once, at invoice time."""
+    return (pico_usd + PICO_USD_PER_CENT // 2) // PICO_USD_PER_CENT
+
+
+def format_usd(pico_usd: int, decimals: int = 6) -> str:
+    """Display only. Pure integer math, so no float ever touches money."""
+    unit = 10 ** (12 - decimals)
+    rounded = (pico_usd + unit // 2) // unit
+    whole, frac = divmod(rounded, 10**decimals)
+    return f"${whole}.{frac:0{decimals}d}"
